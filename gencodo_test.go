@@ -20,12 +20,16 @@ package gencodo
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"text/template"
 
@@ -1275,6 +1279,19 @@ func TestGenDocsWithoutHelpFlag(t *testing.T) {
 	}
 }
 
+func TestGenDocsWithoutHelpFlagKeepsVersion(t *testing.T) {
+	cmd := &cobra.Command{Use: "app", Version: "1.2.3"}
+	cmd.InitDefaultVersionFlag()
+	var out bytes.Buffer
+	const tmpl = `{{range .Flags}}{{.Name}}:{{.SetByCobra}}{{"\n"}}{{end}}`
+	if err := GenDocs(cmd, &out, tmpl, WithoutHelpFlag()); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "version:true\n") || strings.Contains(got, "help:") {
+		t.Errorf("expected Cobra's version flag but not its help flag, got %q", got)
+	}
+}
+
 func TestGenDocsHelpFlagInheritedWhenRootDefinesIt(t *testing.T) {
 	rootCmd := &cobra.Command{Use: "root"}
 	rootCmd.PersistentFlags().BoolP("help", "h", false, "Print help")
@@ -1506,6 +1523,185 @@ func TestGenDocsTreeInvalidCommandTemplateFailsBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestTreeOutputRejectsInvalidNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, index, command string
+	}{
+		{name: "index", index: "sub/index.md", command: "status"},
+		{name: "command", index: "index.md", command: "bad/name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "out")
+			root := &cobra.Command{Use: "app"}
+			root.AddCommand(&cobra.Command{Use: tc.command, Run: func(*cobra.Command, []string) {}})
+			templates := TemplateInfo{IndexFileName: tc.index, IndexTemplate: "index", SingleCommandTemplate: "command"}
+			if tc.name == "index" {
+				if err := ValidateTemplates(templates); err == nil || !strings.Contains(err.Error(), "invalid output file name") {
+					t.Errorf("ValidateTemplates: expected invalid output file name, got %v", err)
+				}
+			}
+			if err := GenMarkdownTree(root, dir, templates, nil); err == nil || !strings.Contains(err.Error(), "invalid output file name") {
+				t.Errorf("expected invalid output file name, got %v", err)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Errorf("output directory must not be created, got stat error %v", err)
+			}
+		})
+	}
+}
+
+func TestTreeOutputRejectsCollisions(t *testing.T) {
+	for _, tc := range []struct {
+		name, index, command string
+		addNested            bool
+	}{
+		{name: "index", index: "app-status.md", command: "status"},
+		{name: "case-only", index: "APP-status.md", command: "status"},
+		{name: "flattened", index: "index.md", command: "group-status", addNested: true},
+	} {
+		for _, mode := range []struct {
+			name string
+			opts []Option
+		}{
+			{name: "write"},
+			{name: "dry-run", opts: []Option{WithDryRun()}},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "out")
+				root := &cobra.Command{Use: "app"}
+				root.AddCommand(&cobra.Command{Use: tc.command, Run: func(*cobra.Command, []string) {}})
+				if tc.addNested {
+					group := &cobra.Command{Use: "group"}
+					group.AddCommand(&cobra.Command{Use: "status", Run: func(*cobra.Command, []string) {}})
+					root.AddCommand(group)
+				}
+				templates := TemplateInfo{IndexFileName: tc.index, IndexTemplate: "index", SingleCommandTemplate: "command"}
+				prepender := func(path string) string {
+					t.Fatalf("prepender called for %q before reporting a collision", path)
+					return ""
+				}
+				if err := GenMarkdownTree(root, dir, templates, prepender, mode.opts...); err == nil || !strings.Contains(err.Error(), "output file name collision") {
+					t.Errorf("expected output file name collision, got %v", err)
+				}
+				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+					t.Errorf("output directory must not be created, got stat error %v", err)
+				}
+			})
+		}
+	}
+}
+
+func treeOutputFixture(t *testing.T) (string, *cobra.Command, TemplateInfo) {
+	t.Helper()
+	root := &cobra.Command{Use: "app"}
+	root.AddCommand(&cobra.Command{Use: "status", Run: func(*cobra.Command, []string) {}})
+	return t.TempDir(), root, TemplateInfo{IndexFileName: "index.md", IndexTemplate: "index", SingleCommandTemplate: "command"}
+}
+
+func assertOutputContent(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("%s: got %q, want %q", filepath.Base(path), got, want)
+	}
+}
+
+func TestTreeOutputRejectsSymlink(t *testing.T) {
+	dir, root, templates := treeOutputFixture(t)
+	sentinel := filepath.Join(dir, "sentinel")
+	const content = "sentinel contents"
+	if err := os.WriteFile(sentinel, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dir, "app-status.md")
+	if err := os.Symlink(sentinel, output); err != nil {
+		const privilegeNotHeld = syscall.Errno(1314) // Windows ERROR_PRIVILEGE_NOT_HELD
+		if runtime.GOOS == "windows" && errors.Is(err, privilegeNotHeld) {
+			t.Skipf("symlink creation privilege unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := GenMarkdownTree(root, dir, templates, nil); err == nil || !strings.Contains(err.Error(), "refusing non-regular output") {
+		t.Errorf("expected refusal of symlink output, got %v", err)
+	}
+	assertOutputContent(t, sentinel, content)
+	info, err := os.Lstat(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("output is no longer a symlink: %v", info.Mode())
+	}
+}
+
+func TestTreeOutputReplacesRegular(t *testing.T) {
+	dir, root, templates := treeOutputFixture(t)
+	if err := GenMarkdownTree(root, dir, templates, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertOutputContent(t, filepath.Join(dir, "app-status.md"), templates.SingleCommandTemplate)
+	assertOutputContent(t, filepath.Join(dir, "index.md"), templates.IndexTemplate)
+
+	templates.SingleCommandTemplate = "replacement command"
+	templates.IndexTemplate = "replacement index"
+	if err := GenMarkdownTree(root, dir, templates, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readDirNames(t, dir), []string{"app-status.md", "index.md"}; !slices.Equal(got, want) {
+		t.Errorf("got output entries %v, want %v", got, want)
+	}
+	assertOutputContent(t, filepath.Join(dir, "app-status.md"), templates.SingleCommandTemplate)
+	assertOutputContent(t, filepath.Join(dir, "index.md"), templates.IndexTemplate)
+}
+
+func linkOutputFixture(t *testing.T, oldPath, newPath string) {
+	t.Helper()
+	if err := os.Link(oldPath, newPath); err != nil {
+		const notSupported = syscall.Errno(50) // Windows ERROR_NOT_SUPPORTED
+		if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS) ||
+			(runtime.GOOS == "windows" && errors.Is(err, notSupported)) {
+			t.Skipf("hard links unsupported: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+func TestTreeOutputReplacesHardLink(t *testing.T) {
+	dir, root, templates := treeOutputFixture(t)
+	sentinel := filepath.Join(dir, "sentinel")
+	const content = "sentinel contents"
+	if err := os.WriteFile(sentinel, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dir, "app-status.md")
+	linkOutputFixture(t, sentinel, output)
+	if err := GenMarkdownTree(root, dir, templates, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertOutputContent(t, output, templates.SingleCommandTemplate)
+	assertOutputContent(t, sentinel, content)
+}
+
+func TestTreeOutputRejectsIndexAlias(t *testing.T) {
+	dir, root, templates := treeOutputFixture(t)
+	output := filepath.Join(dir, "app-status.md")
+	index := filepath.Join(dir, templates.IndexFileName)
+	templates.IndexTemplate = `{{ aliasIndex }}index`
+	funcs := WithFuncs(template.FuncMap{"aliasIndex": func() string {
+		// Create the alias only after the command page has been published.
+		linkOutputFixture(t, output, index)
+		return ""
+	}})
+	if err := GenMarkdownTree(root, dir, templates, nil, funcs); err == nil || !strings.Contains(err.Error(), "output file name collision") {
+		t.Errorf("expected an index alias collision, got %v", err)
+	}
+	assertOutputContent(t, output, templates.SingleCommandTemplate)
+	assertOutputContent(t, index, templates.SingleCommandTemplate)
+}
+
 func TestExampleParserCRLF(t *testing.T) {
 	parser := ExampleParser{}
 	examples := parser.Parse("Info:\r\n  $ cmd one\r\n\r\nMore:\r\n  $ cmd two")
@@ -1514,6 +1710,15 @@ func TestExampleParserCRLF(t *testing.T) {
 	}
 	if examples[0].Info != "Info:" || examples[0].Usage != "  $ cmd one" {
 		t.Errorf("unexpected first example: %+v", examples[0])
+	}
+}
+
+func TestExampleParserPreservesUsageWhitespace(t *testing.T) {
+	parser := ExampleParser{}
+	const usage = "  first\n  second  "
+	examples := parser.Parse(usage)
+	if len(examples) != 1 || examples[0].Info != "" || examples[0].Usage != usage {
+		t.Errorf("expected a usage-only example with usage %q, got %+v", usage, examples)
 	}
 }
 
