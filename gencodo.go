@@ -710,7 +710,7 @@ func (c *config) writeFile(path string, content []byte) error {
 	copy(name[:], prefix)
 	hex.Encode(name[len(prefix):], nonce[:])
 	tempPath := filepath.Join(filepath.Dir(path), string(name[:]))
-	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode) // #nosec G304 -- Random basename in a trusted directory; exclusive creation rejects existing entries.
 	if err != nil {
 		return fmt.Errorf("failed to create temporary file for output %q: %w", path, err)
 	}
