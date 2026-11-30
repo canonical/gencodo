@@ -12,6 +12,19 @@ called out under **Changed** or marked **BREAKING**.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Changed
+- **BREAKING**: Tree generators require plain output filenames. If `IndexFileName` includes a directory, change it to a basename and update links to the index. Existing output entries must be regular files; symbolic links and directories are rejected. (#36)
+- Bumped pflag to 1.1.0 and updated GitHub Actions dependencies. The minimum Go version remains 1.23.
+
+### Fixed
+- Tree generators reject index and command filename collisions before rendering, including case-only differences and collisions between flattened command paths. Dry runs perform the same checks. (#36)
+- Replacing a generated file no longer changes other files hard-linked to the previous output. (#36)
+- `ExampleParser` preserves leading indentation and trailing whitespace in usage blocks. (#36)
+- `WithoutHelpFlag()` keeps Cobra’s automatic `--version` flag. (#36)
+- Both release paths match the exact changelog version and reject sections with no release notes. (#36)
+
 ## [0.3.0] - 2026-09-02
 
 Closes #15, #16, #17, #18, #19, #20.
@@ -145,7 +158,8 @@ _No documented changes available for this version._
 - Support for custom Go templates
 - Example extraction and flag documentation
 
-[Unreleased]: https://github.com/canonical/gencodo/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/canonical/gencodo/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/canonical/gencodo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/canonical/gencodo/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/canonical/gencodo/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/canonical/gencodo/compare/v0.1.3...v0.2.0
