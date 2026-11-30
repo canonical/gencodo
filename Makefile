@@ -100,7 +100,7 @@ endif
 		exit 1; \
 	fi
 	@echo "Checking CHANGELOG.md has a section for $(VERSION)..."
-	@if ! grep -qE '^## \[$(VERSION:v%=%)\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$$' CHANGELOG.md; then \
+	@if ! awk -v ver="$(VERSION:v%=%)" -f scripts/release-notes.awk CHANGELOG.md >/dev/null; then \
 		echo "Error: CHANGELOG.md has no '## [$(VERSION:v%=%)] - YYYY-MM-DD' section"; \
 		exit 1; \
 	fi

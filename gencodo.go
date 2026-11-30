@@ -37,6 +37,9 @@ package gencodo
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -192,7 +195,8 @@ type TemplateInfo struct {
 	SingleCommandTemplate string // Template for individual command files
 }
 
-// Validate checks that all required TemplateInfo fields are non-empty.
+// Validate checks that all required TemplateInfo fields are non-empty and that
+// IndexFileName is a plain file name.
 func (t *TemplateInfo) Validate() error {
 	if t.IndexFileName == "" {
 		return fmt.Errorf("TemplateInfo.IndexFileName cannot be empty")
@@ -203,7 +207,20 @@ func (t *TemplateInfo) Validate() error {
 	if t.SingleCommandTemplate == "" {
 		return fmt.Errorf("TemplateInfo.SingleCommandTemplate cannot be empty")
 	}
+	return validateOutputName(t.IndexFileName)
+}
+
+func validateOutputName(name string) error {
+	if name == "." || !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\:<>\"|?*") ||
+		strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") ||
+		strings.IndexFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) >= 0 {
+		return fmt.Errorf("invalid output file name %q: expected a plain file name", name)
+	}
 	return nil
+}
+
+func outputNameCollision(first, name string) error {
+	return fmt.Errorf("output file name collision: %q and %q", first, name)
 }
 
 // CommandSummary is a short description of a command, used for listing
@@ -499,7 +516,7 @@ func (c *config) flagInfos(flags *pflag.FlagSet) []FlagInfo {
 			return
 		}
 		_, setByCobra := flag.Annotations[cobra.FlagSetByCobraAnnotation]
-		if setByCobra && !c.helpFlag {
+		if flag.Name == "help" && setByCobra && !c.helpFlag {
 			return
 		}
 		_, required := flag.Annotations[cobra.BashCompOneRequiredFlag]
@@ -571,8 +588,38 @@ func genDocsTree(
 	if err != nil {
 		return err
 	}
-	if filePrepender == nil {
-		filePrepender = func(string) string { return "" }
+	data := IndexData{Root: cmd.Name()}
+	var commands []*cobra.Command
+	reserved := map[string]string{strings.ToLower(templates.IndexFileName): templates.IndexFileName}
+	var collect func(*cobra.Command) error
+	collect = func(c *cobra.Command) error {
+		if !documented(c) {
+			return nil
+		}
+		summary := cfg.summary(c)
+		name := summary.File
+		if err := validateOutputName(name); err != nil {
+			return err
+		}
+		key := strings.ToLower(name)
+		if first, exists := reserved[key]; exists {
+			return outputNameCollision(first, name)
+		}
+		reserved[key] = name
+		data.Commands = append(data.Commands, summary)
+		data.Files = append(data.Files, name)
+		commands = append(commands, c)
+		for _, child := range c.Commands() {
+			if err := collect(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, child := range cmd.Commands() {
+		if err := collect(child); err != nil {
+			return err
+		}
 	}
 
 	if !cfg.dryRun {
@@ -581,66 +628,109 @@ func genDocsTree(
 		}
 	}
 
-	var files []string
-	var commands []CommandSummary
-
-	var generateDocs func(*cobra.Command) error
-	generateDocs = func(c *cobra.Command) error {
-		if !documented(c) {
-			return nil
-		}
-
-		basename := cfg.fileFor(c)
+	for i, command := range commands {
+		basename := data.Files[i]
 		filename := filepath.Join(dir, basename)
 
 		buf := new(bytes.Buffer)
-		buf.WriteString(filePrepender(filename))
-		if err := cfg.genDocs(c, buf, commandTmpl); err != nil {
+		if filePrepender != nil {
+			buf.WriteString(filePrepender(filename))
+		}
+		if err := cfg.genDocs(command, buf, commandTmpl); err != nil {
 			return fmt.Errorf("generating %s: %w", basename, err)
 		}
 		if err := cfg.writeFile(filename, buf.Bytes()); err != nil {
 			return err
 		}
-
-		files = append(files, basename)
-		commands = append(commands, cfg.summary(c))
-
-		for _, subCmd := range c.Commands() {
-			if err := generateDocs(subCmd); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
 
-	for _, subCmd := range cmd.Commands() {
-		if err := generateDocs(subCmd); err != nil {
-			return err
-		}
-	}
-
-	data := IndexData{
-		Root:     cmd.Name(),
-		Files:    files,
-		Commands: commands,
-	}
 	buf := new(bytes.Buffer)
 	if err := executeTemplate(indexTmpl, buf, data); err != nil {
 		return fmt.Errorf("generating %s: %w", templates.IndexFileName, err)
 	}
-	return cfg.writeFile(filepath.Join(dir, templates.IndexFileName), buf.Bytes())
+	indexPath := filepath.Join(dir, templates.IndexFileName)
+	if !cfg.dryRun {
+		if err := rejectIndexAlias(dir, indexPath, data.Files); err != nil {
+			return err
+		}
+	}
+	return cfg.writeFile(indexPath, buf.Bytes())
 }
 
-// writeFile writes content to path unless the configuration is a dry run.
+// rejectIndexAlias detects names the host filesystem treats as the same entry
+// even though they passed the case-insensitive name check.
+func rejectIndexAlias(dir, indexPath string, commandNames []string) error {
+	index, err := os.Lstat(indexPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to inspect output %q: %w", indexPath, err)
+	}
+	if !index.Mode().IsRegular() {
+		return nil // writeFile reports non-regular destinations.
+	}
+	for _, name := range commandNames {
+		path := filepath.Join(dir, name)
+		command, err := os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("failed to inspect output %q: %w", path, err)
+		}
+		if os.SameFile(index, command) {
+			return outputNameCollision(filepath.Base(indexPath), name)
+		}
+	}
+	return nil
+}
+
+// writeFile publishes content without opening the destination. The caller must
+// keep the output directory and its ancestors stable and trusted.
 func (c *config) writeFile(path string, content []byte) error {
 	if c.dryRun {
 		return nil
 	}
-	// Generated documentation is meant to be read (and committed) by others,
-	// so use the conventional 0644 rather than a private mode.
-	if err := os.WriteFile(filepath.Clean(path), content, 0644); err != nil { // #nosec G306
-		return fmt.Errorf("failed to write %s: %w", path, err)
+	var mode os.FileMode = 0644
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular output %q", path)
+		}
+		mode &= info.Mode().Perm()
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("failed to inspect output %q: %w", path, err)
 	}
+
+	const prefix = ".gencodo-"
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("failed to generate temporary name for output %q: %w", path, err)
+	}
+	var name [len(prefix) + 2*len(nonce)]byte
+	copy(name[:], prefix)
+	hex.Encode(name[len(prefix):], nonce[:])
+	tempPath := filepath.Join(filepath.Dir(path), string(name[:]))
+	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file for output %q: %w", path, err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("failed to write output %q: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close output %q: %w", path, err)
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("failed to publish output %q: %w", path, err)
+	}
+	published = true
 	return nil
 }
 
@@ -772,8 +862,7 @@ func (p *ExampleParser) Parse(example string) []ExampleInfo {
 	var results []ExampleInfo
 
 	for _, entry := range entries {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
+		if strings.TrimSpace(entry) == "" {
 			continue
 		}
 
